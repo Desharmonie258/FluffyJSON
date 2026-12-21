@@ -1,0 +1,15 @@
+# local reference material, internal dev docs & legacy probe (not committed)
+ref/
+docs/
+probe/
+build_probe.bat
+
+# build output
+build/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.map
+*.asi
