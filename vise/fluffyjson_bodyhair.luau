@@ -1,4 +1,4 @@
--- FluffyJSON v1.0.0 - body-hair items for the VISE 0.9.5 native wardrobe item API.
+-- FluffyJSON v1.0.1 - body-hair items for the VISE 0.9.5 native wardrobe item API.
 -- Memory only: VISE copies/publishes its own tables; no game files are touched.
 --
 -- One-shot registration at startup: as soon as VISE's item-set lists are readable, append the
@@ -75,9 +75,47 @@ local function make_joaat(key)
 end
 
 local started = false
+local syncAcc = 0.0
+local SLOT_CHEST_HAIR = 0xDA736954
+local IPC_FLUF_INVID  = 0x464C5546 -- 'FLUF' IPC sentinel intercepted by FluffyJSON.asi
+local ipcDummyBuf     = buffer.create(32)
 
-vise.on_tick(function()
+-- Lightweight 20 Hz sync: asks FluffyJSON.asi which custom tier is actually committed (never
+-- fires on mirror hover preview!) and grants ONLY that committed tier into Jason's real inventory
+-- slot 0xDA736954 via VISE::_WARDROBE_GRANT.
+local function sync_active_custom_grant()
+    local okQ, activeHash = native_call(
+        "INVENTORY::INVENTORY_GET_GUID_FROM_ITEMID",
+        "u32,buf,u32,u32,buf->u32",
+        IPC_FLUF_INVID,
+        ipcDummyBuf,
+        0,
+        0,
+        ipcDummyBuf
+    )
+    if not okQ or type(activeHash) ~= "number" or activeHash == 0 then
+        return
+    end
+    for _, item in ITEMS do
+        if item.hash == activeHash then
+            local okH, has = native_call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, item.hash)
+            if okH and has ~= true then
+                local okG, resG = native_call("VISE::_WARDROBE_GRANT", "u64,u64,u64->i32", item.hash, SLOT_CHEST_HAIR, 1)
+                log(string.format("synced Applied inventory grant for %s (%s) -> ok=%s res=%s", item.name_en, hex(item.hash), tostring(okG), tostring(resG)))
+            end
+            return
+        end
+    end
+end
+
+vise.on_tick(function(dt)
     if started then
+        local step = if type(dt) == "number" and dt > 0 and dt < 1 then dt else (1 / 60)
+        syncAcc += step
+        if syncAcc >= 0.05 then
+            syncAcc = 0.0
+            sync_active_custom_grant()
+        end
         return
     end
     started = true

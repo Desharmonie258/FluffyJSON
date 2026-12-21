@@ -2,6 +2,15 @@
 
 All notable changes to **FluffyJSON** will be documented in this file.
 
+## [1.0.1] - 2026-12-21
+
+### Fixed & Improved
+- **Reliable 5-tier mirror switching**: Fixed intermittent switching and stale "Applied" states when switching between Tiers 1–5 in any order without exiting the mirror.
+- **Exclusive "Applied" state**: Inactive tiers (including vanilla Tiers 1/2 and previously selected custom tiers) now immediately uncheck when another tier is applied, keeping the Apply button available on all 4 non-active tiers.
+- **No hover-preview false grants**: Replaced component polling in `fluffyjson_bodyhair.luau` with direct IPC from `FluffyJSON.asi` so hovering over Tiers 3–5 never prematurely grants items or hides the Apply button.
+- **Vanilla Tier 2 layering**: Tiers 3, 4, and 5 now explicitly layer vanilla Tier 2 (**Hairy Chest**) underneath their full-body, armpit, leg, and genital hair pieces.
+- **Smoother menu responsiveness**: Removed background preview polling and added burst-scan suppression on mirror open so vanilla Tier 1 ↔ 2 remains completely native and lag-free.
+
 ## [1.0.0] - 2026-12-21
 
 ### Initial Release

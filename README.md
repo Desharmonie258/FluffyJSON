@@ -66,7 +66,7 @@ Output: a ready-to-drop `build\` folder (`build\mods\FluffyJSON.asi` + `build\sc
 ```text
 FluffyJSON/
   build.bat                        MSVC build script -> drag-and-drop build\ folder
-  src\main.cpp                     Kerosene addon (v1.0.0): Home-Free AcquireCost fix, mirror apply closure, outfit save & diagnostic tools
+  src\main.cpp                     Kerosene addon (v1.0.1): Home-Free AcquireCost fix, mirror apply closure, outfit save & diagnostic tools
   vise\fluffyjson_bodyhair.luau    VISE 0.9.5 Luau script: registers L3/L4/L5 into Jason's mirror Body Hair node (0x036D361E)
   third_party\kerosene\            Vendored kerosene_addon.h (Addon API 1.3) & MIT license
   build\                           Drag-and-drop output (gitignored): mods\FluffyJSON.asi + scripts\fluffyjson_bodyhair.luau

@@ -33,10 +33,10 @@
 
 #define PROBE_ID      "fluffyjson.bodyhair"
 #define PROBE_NAME    "FluffyJSON"
-#define PROBE_VERSION "1.0.0"
+#define PROBE_VERSION "1.0.1"
 
 // Readable by Workshop tools without loading the DLL. Literals are required by the macro.
-KEROSENE_ADDON_MANIFEST("fluffyjson.bodyhair", "FluffyJSON", "1.0.0", 0);
+KEROSENE_ADDON_MANIFEST("fluffyjson.bodyhair", "FluffyJSON", "1.0.1", 0);
 
 namespace {
 
@@ -2121,11 +2121,12 @@ void dumpCostRec(FILE* f, const char* label, uintptr_t arr, uint16_t count, uint
 //    - Re-verifies once right after exiting the mirror in case the mirror script restores its
 //      pre-preview look on exit.
 // -------------------------------------------------------------------------------------------------
-constexpr uintptr_t kRvaInvGetGuid2 = 0x03E8A200ULL;
+constexpr uintptr_t kRvaInvGetGuid2     = 0x03E8A200ULL;
 const uint8_t kExpInvGetGuid2[13] = {
     0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE
 };
 constexpr uint32_t kInvIdJason       = 0xC0000003u;
+constexpr uint32_t kInvIdFlufIpc     = 0x464C5546u; // 'FLUF' IPC sentinel from fluffyjson_bodyhair.luau
 constexpr uint32_t kSlotChestHair    = 0xDA736954u;
 constexpr uint32_t kPersCharJason    = 0x072B3FF4u;
 
@@ -2139,36 +2140,27 @@ NativeHandlerFn2 g_origInvGuid2 = nullptr;
 int g_hookInvGuid2 = 0;
 
 volatile uint32_t g_activeCustomItem = 0;   // 0 = vanilla, else kViseL3 / kViseL4 / kViseL5
+volatile uint32_t g_committedTier    = 0;   // last confirmed tier (vanilla or custom)
 uint32_t g_lastInvItem = 0;
 uint64_t g_lastInvMs = 0;
+uint64_t g_burstUntilMs = 0;                // suppresses focus/apply during the 5-item menu-open burst
 volatile uint32_t g_focusedItem = 0;
 uint64_t g_focusSetMs = 0;
 uint64_t g_lastApplyMs = 0;
 volatile uint64_t g_inMirrorUntil = 0;
-volatile uint64_t g_lastAcceptMs = 0;
 volatile bool g_needExitVerify = false;
-volatile uint32_t g_pendingMirrorApply = 0; // non-zero = queued to worker job
 volatile bool g_initWornChecked = false;
 volatile bool g_initWornInFlight = false;
+
+volatile uint32_t g_pendingCommitItem  = 0;
+volatile bool     g_commitInFlight     = false;
 
 bool isCustomBodyHairItem(uint32_t h) {
     return h == kViseL3 || h == kViseL4 || h == kViseL5;
 }
 
-// PAD::IS_CONTROL_JUST_PRESSED (0xE224B6D0A7FBE8EF): (int padGroup, int control) -> BOOL.
-// Uses the game's abstract INPUT_FRONTEND_ACCEPT (201) action (works with any TrueKeys / custom
-// keybind or gamepad mapping; no hardcoded physical keys).
-bool nativeAcceptJustPressed() {
-    if (!g_init || !g_push || !g_call) return false;
-    const uint64_t grps[2] = {2ULL, 0ULL};
-    for (int i = 0; i < 2; ++i) {
-        g_init(0xE224B6D0A7FBE8EFULL);
-        g_push(grps[i]);
-        g_push(201);
-        uint64_t* r = g_call();
-        if (r != nullptr && (r[0] & 0xFFu) != 0) return true;
-    }
-    return false;
+bool isVanillaBodyHairItem(uint32_t h) {
+    return h == kMirrorItemShaved || h == kMirrorItemHairy;
 }
 
 // Mirror's own outfit-save natives (Kerosene wardrobe.cpp "Keep In Save", PR #159):
@@ -2264,16 +2256,11 @@ bool wearIfNotWearing(const uint64_t ref[2], uint32_t item, bool alreadyWearing)
     return wear_key_now(ref, key);
 }
 
-void jobApplyMirrorTier(void* user) {
-    const uint32_t target = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(user));
-    resolve_vh();
-    ensure_base();
-    uint64_t ref[2] = {0, 0};
-    if (!get_player_ped(ref)) return;
-
+// Apply visual MetaPed pieces for any of the 5 tiers (vanilla 1/2 or custom 3/4/5).
+// Does NOT save to outfit unless saveOutfit == true.
+void applyTierAppearance(const uint64_t ref[2], uint32_t target, bool saveOutfit) {
     TierRecipe recipe{};
     if (getTierRecipe(target, recipe)) {
-        bool hasHairyBase = false;
         bool hasBody = false, hasArmpit = false, hasLeg = false, hasGenital = false;
         uint64_t ped = 0, meta = 0;
         if (ped_to_meta(ref, ped, meta)) {
@@ -2283,12 +2270,13 @@ void jobApplyMirrorTier(void* user) {
                 for (int i = 0; i < n; ++i) {
                     const uint32_t it = worn[i].item;
                     const uint32_t cat = worn[i].cat;
-                    if (it == kMirrorItemHairy || it == 0xB2024167u) hasHairyBase = true;
                     if (it == recipe.body)    hasBody = true;
                     if (it == recipe.armpit)  hasArmpit = true;
                     if (it == recipe.leg)     hasLeg = true;
                     if (it == recipe.genital) hasGenital = true;
 
+                    // Strip Shaved / non-Hairy chest piece so vanilla Tier 2 (Hairy Chest) always layers cleanly.
+                    if (cat == kCatChest && it != kMirrorItemHairy && it != 0xB2024167u) native_remove_item(ref, it);
                     if (cat == kCatBody && it != recipe.body)       native_remove_item(ref, it);
                     if (cat == kCatArmpit && it != recipe.armpit)   native_remove_item(ref, it);
                     if (cat == kCatLeg && it != recipe.leg)         native_remove_item(ref, it);
@@ -2296,21 +2284,23 @@ void jobApplyMirrorTier(void* user) {
                 }
             }
         }
-        if (!hasHairyBase) {
-            wearIfNotWearing(ref, kMirrorItemHairy, false);
-            if (g_wait) g_wait(40);
-        }
+        // Always explicitly wear vanilla Tier 2 (Hairy Chest 0x83675BCE) underneath Tier 3/4/5
+        // so it layers with full-body hair even after inventory unequip/remove of vanilla Hairy.
+        wearIfNotWearing(ref, kMirrorItemHairy, false);
+        if (g_wait) g_wait(50);
         wearIfNotWearing(ref, recipe.body, hasBody);
         wearIfNotWearing(ref, recipe.armpit, hasArmpit);
         wearIfNotWearing(ref, recipe.leg, hasLeg);
         wearIfNotWearing(ref, recipe.genital, hasGenital);
-        if (g_wait) g_wait(60);
-        saveJasonLookToOutfit(ref);
-        logf("FluffyJSON: mirror applied custom tier body=0x%08X armpit=0x%08X leg=0x%08X genital=0x%08X",
-             recipe.body, recipe.armpit, recipe.leg, recipe.genital);
-    } else if (target == kMirrorItemShaved || target == kMirrorItemHairy) {
-        // Switching back to vanilla Shaved / Hairy: strip custom body/armpit/leg/genital and restore vanilla leg/genital.
-        bool hasVanillaLeg = false, hasVanillaGenital = false;
+        if (saveOutfit) {
+            if (g_wait) g_wait(60);
+            saveJasonLookToOutfit(ref);
+            logf("FluffyJSON: committed custom tier (Hairy base + body=0x%08X armpit=0x%08X leg=0x%08X genital=0x%08X)",
+                 recipe.body, recipe.armpit, recipe.leg, recipe.genital);
+        }
+    } else if (isVanillaBodyHairItem(target)) {
+        // Strip custom body/armpit/leg/genital and any conflicting chest piece, then restore vanilla.
+        bool hasVanillaLeg = false, hasVanillaGenital = false, hasTargetChest = false;
         uint64_t ped = 0, meta = 0;
         if (ped_to_meta(ref, ped, meta)) {
             WornRec worn[kMaxWorn];
@@ -2321,20 +2311,39 @@ void jobApplyMirrorTier(void* user) {
                     const uint32_t cat = worn[i].cat;
                     if (it == kVanillaLegHair)     hasVanillaLeg = true;
                     if (it == kVanillaGenitalHair) hasVanillaGenital = true;
+                    if (target == kMirrorItemHairy && (it == kMirrorItemHairy || it == 0xB2024167u)) hasTargetChest = true;
+                    if (target == kMirrorItemShaved && it == kMirrorItemShaved) hasTargetChest = true;
 
                     if (cat == kCatBody || cat == kCatArmpit) native_remove_item(ref, it);
                     if (cat == kCatLeg && it != kVanillaLegHair) native_remove_item(ref, it);
                     if (cat == kCatGenital && it != kVanillaGenitalHair) native_remove_item(ref, it);
+                    if (cat == kCatChest && !hasTargetChest) native_remove_item(ref, it);
                 }
             }
         }
         wearIfNotWearing(ref, kVanillaLegHair, hasVanillaLeg);
         wearIfNotWearing(ref, kVanillaGenitalHair, hasVanillaGenital);
-        wearIfNotWearing(ref, target, false);
-        if (g_wait) g_wait(60);
-        saveJasonLookToOutfit(ref);
-        logf("FluffyJSON: mirror restored vanilla tier 0x%08X (+ vanilla leg/genital)", target);
+        wearIfNotWearing(ref, target, hasTargetChest);
+        if (saveOutfit) {
+            if (g_wait) g_wait(60);
+            saveJasonLookToOutfit(ref);
+            logf("FluffyJSON: committed vanilla tier 0x%08X (+ vanilla leg/genital)", target);
+        }
     }
+}
+
+void jobCommitMirrorTier(void*) {
+    resolve_vh();
+    ensure_base();
+    while (true) {
+        const uint32_t target = g_pendingCommitItem;
+        if (target == 0) break;
+        g_pendingCommitItem = 0;
+        uint64_t ref[2] = {0, 0};
+        if (!get_player_ped(ref)) break;
+        applyTierAppearance(ref, target, true);
+    }
+    g_commitInFlight = false;
 }
 
 void jobCheckInitialCustomWorn(void*) {
@@ -2349,19 +2358,23 @@ void jobCheckInitialCustomWorn(void*) {
     if (n <= 0) { g_initWornInFlight = false; return; }
     g_initWornChecked = true;
     g_initWornInFlight = false;
+    bool hasHairy = false;
     for (int i = 0; i < n; ++i) {
         if (isCustomBodyHairItem(worn[i].item)) {
             g_activeCustomItem = worn[i].item;
+            g_committedTier = worn[i].item;
             logf("FluffyJSON: detected already-worn custom bodyhair 0x%08X on startup", worn[i].item);
             return;
         }
+        if (worn[i].item == kMirrorItemHairy || worn[i].item == 0xB2024167u) hasHairy = true;
     }
+    g_committedTier = hasHairy ? kMirrorItemHairy : kMirrorItemShaved;
 }
 
-void jobVerifyCustomAfterMirror(void*) {
+void jobVerifyAfterMirror(void*) {
+    if (g_wait) g_wait(350);
     const uint32_t want = g_activeCustomItem;
     if (!isCustomBodyHairItem(want)) return;
-    if (g_wait) g_wait(400);
     resolve_vh();
     ensure_base();
     uint64_t ref[2] = {0, 0};
@@ -2370,32 +2383,37 @@ void jobVerifyCustomAfterMirror(void*) {
     if (!ped_to_meta(ref, ped, meta)) return;
     WornRec worn[kMaxWorn];
     const int n = read_worn_records(meta, worn, kMaxWorn);
-    bool wearing = false;
+    bool hasTarget = false, hasHairy = false;
     if (n > 0) {
         for (int i = 0; i < n; ++i) {
-            if (worn[i].item == want) { wearing = true; break; }
+            if (worn[i].item == want) hasTarget = true;
+            if (worn[i].item == kMirrorItemHairy || worn[i].item == 0xB2024167u) hasHairy = true;
         }
     }
-    if (!wearing) {
-        logf("FluffyJSON: mirror exit reverted preview; re-applying 0x%08X and saving outfit", want);
-        jobApplyMirrorTier(reinterpret_cast<void*>(static_cast<uintptr_t>(want)));
+    if (!hasTarget || !hasHairy) {
+        logf("FluffyJSON: mirror exit reverted custom/base tier; re-applying 0x%08X + Hairy base", want);
+        applyTierAppearance(ref, want, true);
     }
 }
 
 void triggerMirrorApply(uint32_t itemHash, uint64_t now, const char* source) {
-    if (now - g_lastApplyMs < 150ULL) return;
+    if (now - g_lastApplyMs < 250ULL) return;
     if (isCustomBodyHairItem(itemHash) && itemHash != g_activeCustomItem) {
         g_activeCustomItem = itemHash;
+        g_committedTier = itemHash;
         g_lastApplyMs = now;
-        g_pendingMirrorApply = itemHash;
+        g_pendingCommitItem = itemHash;
         g_needExitVerify = true;
         logf("FluffyJSON: mirror Apply (%s) -> custom 0x%08X", source, itemHash);
-    } else if ((itemHash == kMirrorItemShaved || itemHash == kMirrorItemHairy) && g_activeCustomItem != 0) {
+    } else if (isVanillaBodyHairItem(itemHash) && g_activeCustomItem != 0) {
+        // Only intervene on vanilla items when transitioning AWAY from a custom tier!
+        // Vanilla 1 <-> 2 is left 100% untouched for the game's native handler.
         g_activeCustomItem = 0;
+        g_committedTier = itemHash;
         g_lastApplyMs = now;
-        g_pendingMirrorApply = itemHash;
+        g_pendingCommitItem = itemHash;
         g_needExitVerify = false;
-        logf("FluffyJSON: mirror Apply (%s) -> vanilla 0x%08X", source, itemHash);
+        logf("FluffyJSON: mirror Apply (%s) -> vanilla 0x%08X (clearing custom)", source, itemHash);
     }
 }
 
@@ -2406,36 +2424,53 @@ void detourInvGuid2(InvGuidNativeCtx* ctx) {
         itemHash = static_cast<uint32_t>(ctx->args[2]);
         slotHash = static_cast<uint32_t>(ctx->args[3]);
     }
+
+    // Lightweight IPC from fluffyjson_bodyhair.luau: returns the committed custom tier hash
+    // (0 if vanilla) so Luau ONLY grants the committed tier and NEVER grants on hover preview.
+    if (invId == kInvIdFlufIpc) {
+        if (ctx && ctx->ret) *ctx->ret = static_cast<uint64_t>(g_activeCustomItem);
+        return;
+    }
+
     if (g_origInvGuid2) g_origInvGuid2(ctx);
 
     const bool isBodyHair = (invId == kInvIdJason && slotHash == kSlotChestHair &&
-                             (itemHash == kMirrorItemShaved || itemHash == kMirrorItemHairy ||
-                              isCustomBodyHairItem(itemHash)));
+                             (isVanillaBodyHairItem(itemHash) || isCustomBodyHairItem(itemHash)));
     if (!isBodyHair) return;
 
     const uint64_t now = GetTickCount64();
-    g_inMirrorUntil = now + 2000ULL;
+    g_inMirrorUntil = now + 2500ULL;
 
-    // Keybind-agnostic Apply detection (works with TrueKeys / any custom keybind or gamepad):
-    // - Opening the menu scans all 5 items in a < 30 ms burst (ignored for focus).
-    // - Moving the cursor queries INV_GET_GUID once for the newly focused item.
-    // - Pressing whatever key/button is bound to Apply causes the game itself to query
-    //   INV_GET_GUID a second time for the same focused item (>= 40 ms after focus).
-    const bool inBurst = (itemHash != g_lastInvItem) && (now - g_lastInvMs < 30ULL);
-    if (!inBurst) {
+    // Detect the 5-item menu-open burst scan: whenever two distinct items are queried < 35 ms
+    // apart, suppress focus/Apply for 80 ms so duplicate per-item calls inside the burst never
+    // leak into g_focusedItem or false-trigger Apply.
+    if (itemHash != g_lastInvItem && (now - g_lastInvMs) < 35ULL) {
+        g_burstUntilMs = now + 80ULL;
+        g_focusedItem = 0;
+    }
+
+    if (now >= g_burstUntilMs) {
         if (itemHash != g_focusedItem) {
             g_focusedItem = itemHash;
             g_focusSetMs = now;
-        } else if (now - g_focusSetMs >= 40ULL) {
+        } else if ((now - g_focusSetMs) >= 150ULL && (now - g_lastInvMs) >= 80ULL) {
+            // Same focused item queried again after a real pause (>= 80 ms since last call) ->
+            // genuine Apply press! (Back-to-back 0 ms duplicate calls are ignored.)
             triggerMirrorApply(itemHash, now, "mirror");
         }
     }
     g_lastInvItem = itemHash;
     g_lastInvMs = now;
 
-    // Override Applied / Not Applied status when a custom tier is active.
-    if (g_activeCustomItem != 0 && ctx && ctx->ret) {
-        *reinterpret_cast<uint32_t*>(ctx->ret) = (itemHash == g_activeCustomItem) ? 1u : 0u;
+    // Hide inactive body-hair items so ONLY the single currently active tier is checked in the
+    // mirror menu (and the other 4 always show "Not Applied" + Apply button):
+    // - Custom tier active: hide Shaved, Hairy, and the other 2 custom tiers.
+    // - Vanilla tier active: hide all 3 custom tiers (leave Shaved/Hairy 100% native).
+    const bool hideItem = (g_activeCustomItem != 0)
+        ? (itemHash != g_activeCustomItem)
+        : isCustomBodyHairItem(itemHash);
+    if (hideItem && ctx && ctx->ret) {
+        *ctx->ret = 0ULL;
     }
 }
 
@@ -2611,22 +2646,19 @@ void viseMirrorFixAndDump(bool silentIfWaiting) {
 void KEROSENE_CALL onViseFixTick(void*, double) {
     const uint64_t now = GetTickCount64();
 
-    if (g_inMirrorUntil != 0 && now > g_inMirrorUntil) {
-        g_focusedItem = 0;
+    // Dispatch committed Apply job (applies pieces + saves outfit).
+    if (!g_commitInFlight && g_pendingCommitItem != 0 && g_api) {
+        g_commitInFlight = true;
+        if (g_api->post_job(C(), "fluffyjson: mirror commit tier", jobCommitMirrorTier, nullptr) != KEROSENE_OK) {
+            g_commitInFlight = false;
+        }
     }
 
-    // Dispatch queued mirror Apply onto the worker fiber (safe to WAIT/stream).
-    const uint32_t pending = g_pendingMirrorApply;
-    if (pending != 0 && g_api) {
-        g_pendingMirrorApply = 0;
-        g_api->post_job(C(), "fluffyjson: mirror apply tier", jobApplyMirrorTier,
-                        reinterpret_cast<void*>(static_cast<uintptr_t>(pending)));
-    }
-
-    // After exiting the mirror, verify once that the mirror script did not revert our custom tier.
-    if (g_needExitVerify && g_activeCustomItem != 0 && g_inMirrorUntil != 0 && now > g_inMirrorUntil && g_api) {
+    // After mirror activity stops, verify once that custom tier wasn't reverted on mirror exit.
+    if (g_needExitVerify && !g_commitInFlight && g_activeCustomItem != 0 &&
+        g_inMirrorUntil != 0 && now > g_inMirrorUntil && g_api) {
         g_needExitVerify = false;
-        g_api->post_job(C(), "fluffyjson: verify after mirror", jobVerifyCustomAfterMirror, nullptr);
+        g_api->post_job(C(), "fluffyjson: verify after mirror", jobVerifyAfterMirror, nullptr);
     }
 
     if (now < g_viseFixNextTry) return;
