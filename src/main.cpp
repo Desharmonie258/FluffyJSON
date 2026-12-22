@@ -33,10 +33,10 @@
 
 #define PROBE_ID      "fluffyjson.bodyhair"
 #define PROBE_NAME    "FluffyJSON"
-#define PROBE_VERSION "1.0.1"
+#define PROBE_VERSION "1.0.2"
 
 // Readable by Workshop tools without loading the DLL. Literals are required by the macro.
-KEROSENE_ADDON_MANIFEST("fluffyjson.bodyhair", "FluffyJSON", "1.0.1", 0);
+KEROSENE_ADDON_MANIFEST("fluffyjson.bodyhair", "FluffyJSON", "1.0.2", 0);
 
 namespace {
 
@@ -58,13 +58,20 @@ char g_hairSummary[300] = "not run";
 uintptr_t g_gameBase = 0;
 bool g_haveBase = false;
 
+typedef void (*VhLogLineFn)(const char*);
+VhLogLineFn g_vhLogLine = nullptr;
+
 void logf(const char* fmt, ...) {
     char b[480];
     va_list a;
     va_start(a, fmt);
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
-    if (g_api) g_api->log(C(), KEROSENE_LOG_INFO, b);
+    if (g_api) {
+        g_api->log(C(), KEROSENE_LOG_INFO, b);
+    } else if (g_vhLogLine) {
+        g_vhLogLine(b);
+    }
 }
 
 void notifyf(const char* fmt, ...) {
@@ -223,6 +230,8 @@ typedef bool (*VhExistsFn)(uint64_t);
 typedef void (*VhWaitFn)(uint32_t);
 typedef void* (*VhGameBaseFn)();
 typedef uint32_t (*VhGameVersionFn)();
+typedef void (*VhScriptRegisterFn)(HMODULE, void(*)());
+typedef void (*VhScriptUnregisterFn)(HMODULE);
 
 VhInitFn   g_init = nullptr;
 VhPushFn   g_push = nullptr;
@@ -231,6 +240,9 @@ VhExistsFn g_exists = nullptr;
 VhWaitFn   g_wait = nullptr;
 VhGameBaseFn    g_getGameBase = nullptr;
 VhGameVersionFn g_getGameVersion = nullptr;
+
+HMODULE       g_selfModule = nullptr;
+volatile bool g_standaloneRegistered = false;
 
 bool resolve_vh();
 
@@ -492,6 +504,7 @@ bool resolve_vh() {
     g_wait   = reinterpret_cast<VhWaitFn>(reinterpret_cast<void*>(GetProcAddress(vh, "scriptWait")));
     g_getGameBase    = reinterpret_cast<VhGameBaseFn>(reinterpret_cast<void*>(GetProcAddress(vh, "getGameBase")));
     g_getGameVersion = reinterpret_cast<VhGameVersionFn>(reinterpret_cast<void*>(GetProcAddress(vh, "getGameVersion")));
+    g_vhLogLine      = reinterpret_cast<VhLogLineFn>(reinterpret_cast<void*>(GetProcAddress(vh, "logLine")));
     if (!g_init || !g_push || !g_call) {
         snprintf(g_vhNote, sizeof g_vhNote, "ViceHook found, nativeInit/Push/Call missing");
         return false;
@@ -2332,6 +2345,24 @@ void applyTierAppearance(const uint64_t ref[2], uint32_t target, bool saveOutfit
     }
 }
 
+bool isTierFullyWorn(const uint64_t ref[2], uint32_t target) {
+    TierRecipe recipe{};
+    if (!getTierRecipe(target, recipe)) return true;
+    uint64_t ped = 0, meta = 0;
+    if (!ped_to_meta(ref, ped, meta)) return false;
+    WornRec worn[kMaxWorn];
+    const int n = read_worn_records(meta, worn, kMaxWorn);
+    if (n <= 0) return false;
+    bool hasHairy = false, hasBody = false, hasArmpit = false;
+    for (int i = 0; i < n; ++i) {
+        const uint32_t it = worn[i].item;
+        if (it == kMirrorItemHairy || it == 0xB2024167u) hasHairy = true;
+        if (it == recipe.body)   hasBody = true;
+        if (it == recipe.armpit) hasArmpit = true;
+    }
+    return hasHairy && hasBody && hasArmpit;
+}
+
 void jobCommitMirrorTier(void*) {
     resolve_vh();
     ensure_base();
@@ -2342,6 +2373,22 @@ void jobCommitMirrorTier(void*) {
         uint64_t ref[2] = {0, 0};
         if (!get_player_ped(ref)) break;
         applyTierAppearance(ref, target, true);
+
+        // When equipping a custom tier, fluffyjson_bodyhair.luau runs VISE::_WARDROBE_GRANT +
+        // INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID so the mirror renders the native solid-circle
+        // "Applied" badge. That async inventory transaction can rebuild the ped from the Shaved
+        // template ~150-500 ms later; poll briefly and re-apply our layered pieces if stripped.
+        if (isCustomBodyHairItem(target) && g_wait) {
+            for (int pass = 0; pass < 4; ++pass) {
+                g_wait(250);
+                if (g_pendingCommitItem != 0 || g_activeCustomItem != target) break;
+                if (!get_player_ped(ref)) break;
+                if (!isTierFullyWorn(ref, target)) {
+                    logf("FluffyJSON: async equip stripped custom/base tier; re-applying 0x%08X + Hairy base", target);
+                    applyTierAppearance(ref, target, true);
+                }
+            }
+        }
     }
     g_commitInFlight = false;
 }
@@ -2524,9 +2571,12 @@ void viseMirrorFixAndDump(bool silentIfWaiting) {
         return;
     }
 
-    char path[600];
-    data_path("vise_mirror_diag.txt", path, sizeof path);
-    FILE* f = std::fopen(path, "wb");
+    FILE* f = nullptr;
+    if (g_dir[0]) {
+        char path[600];
+        data_path("vise_mirror_diag.txt", path, sizeof path);
+        f = std::fopen(path, "wb");
+    }
     if (f) std::fprintf(f, "# FluffyJSON v%s VISE mirror entry + AcquireCost diagnostic (base 0x%llX)\n", PROBE_VERSION, (unsigned long long)g_gameBase);
     if (f) std::fprintf(f, "# Body Hair node 0x%08X entries=0x%llX count=%u cap=%u\n",
                         node->hash, (unsigned long long)reinterpret_cast<uintptr_t>(node->entries), unsigned(oc), unsigned(node->entry_cap));
@@ -2641,6 +2691,43 @@ void viseMirrorFixAndDump(bool silentIfWaiting) {
              "VISE diag+fix done: node=%u entries (fixedD1=%d), HomeFree costs patched=%d -> vise_mirror_diag.txt",
              unsigned(oc), fixedEntries, fixedCosts);
     logf("FluffyJSON: %s", g_mirrorStatus);
+}
+
+void standaloneScriptMain() {
+    resolve_vh();
+    ensure_base();
+    if (!g_wait) return;
+
+    installExecTxTrace();
+    logf("FluffyJSON %s standalone ViceHook script active (Kerosene optional; debug UI attaches when Kerosene loads)", PROBE_VERSION);
+
+    while (true) {
+        const uint64_t now = GetTickCount64();
+
+        if (!g_commitInFlight && g_pendingCommitItem != 0) {
+            g_commitInFlight = true;
+            jobCommitMirrorTier(nullptr);
+        }
+
+        if (g_needExitVerify && !g_commitInFlight && g_activeCustomItem != 0 &&
+            g_inMirrorUntil != 0 && now > g_inMirrorUntil) {
+            g_needExitVerify = false;
+            jobVerifyAfterMirror(nullptr);
+        }
+
+        if (now >= g_viseFixNextTry) {
+            g_viseFixNextTry = now + 1000;
+            if (!g_initWornChecked && !g_initWornInFlight) {
+                g_initWornInFlight = true;
+                jobCheckInitialCustomWorn(nullptr);
+            }
+            if (!g_viseFixDone) {
+                viseMirrorFixAndDump(true);
+            }
+        }
+
+        g_wait(16);
+    }
 }
 
 void KEROSENE_CALL onViseFixTick(void*, double) {
@@ -2822,10 +2909,12 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
     if (api->get_data_dir(c, g_dir, sizeof g_dir) != KEROSENE_OK) g_dir[0] = 0;
     ensure_base();
     resolve_vh();
-    // v0.6.6: VISE 0.9.5 adds the 3 items via scripts\fluffyjson_bodyhair.luau.
-    // Pure data check/fix + read-only INV_GET_GUID logger for the 5 bodyhair items (no conflict with VISE).
+    // v1.0.2+: core mirror logic runs on ViceHook's standalone script fiber (Kerosene optional).
+    // Only register Kerosene's tick fallback if the standalone fiber wasn't registered in DllMain.
     installExecTxTrace();
-    api->register_tick(c, onViseFixTick, nullptr);
+    if (!g_standaloneRegistered) {
+        api->register_tick(c, onViseFixTick, nullptr);
+    }
 
     // ---- main page ----
     const KeroMenu mainPage = api->menu_create(c, "FluffyJSON");
@@ -2895,18 +2984,43 @@ KEROSENE_EXPORT int32_t KEROSENE_CALL kerosene_addon_init(const KeroseneApiV1* a
 }
 
 KEROSENE_EXPORT void KEROSENE_CALL kerosene_addon_shutdown(void) {
-    removeExecTxTrace();
-    mirrorTraceRemove();
-    mirrorRestore();
-    viseCostRestore();
+    if (!g_standaloneRegistered) {
+        removeExecTxTrace();
+        mirrorTraceRemove();
+        mirrorRestore();
+        viseCostRestore();
+    }
     g_api = nullptr;
 }
 
 }  // extern "C"
 
-// Insert-hot-reload may not call shutdown: restore the data patch when the DLL goes away.
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
-    (void)hinst; (void)reserved;
-    if (reason == DLL_PROCESS_DETACH) { removeExecTxTrace(); mirrorTraceRemove(); mirrorRestore(); viseCostRestore(); }
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_selfModule = hinst;
+        DisableThreadLibraryCalls(hinst);
+        HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
+        if (vh) {
+            auto reg = reinterpret_cast<VhScriptRegisterFn>(reinterpret_cast<void*>(GetProcAddress(vh, "scriptRegister")));
+            if (reg) {
+                reg(hinst, standaloneScriptMain);
+                g_standaloneRegistered = true;
+            }
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_standaloneRegistered && g_selfModule) {
+            HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
+            if (vh) {
+                auto unreg = reinterpret_cast<VhScriptUnregisterFn>(reinterpret_cast<void*>(GetProcAddress(vh, "scriptUnregister")));
+                if (unreg) unreg(g_selfModule);
+            }
+            g_standaloneRegistered = false;
+        }
+        removeExecTxTrace();
+        mirrorTraceRemove();
+        mirrorRestore();
+        viseCostRestore();
+    }
     return TRUE;
 }

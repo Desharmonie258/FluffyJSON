@@ -1,6 +1,6 @@
 # FluffyJSON
 
-A **GTA VI (Xbox Series 1.0.2.1, offline Story Mode)** mod (Kerosene addon + VISE 0.9.5 Luau script) that expands Jason's native safehouse bathroom mirror **Body Hair** menu from 2 vanilla options to **5 tiers**, adding full-body density progression (chest/back/arms, armpit, leg, and genital hair).
+A **GTA VI (Xbox Series 1.0.2.1, offline Story Mode)** mod (standalone ViceHook `.asi` + VISE Luau script, with optional Kerosene debug UI) that expands Jason's native safehouse bathroom mirror **Body Hair** menu from 2 vanilla options to **5 tiers**, adding full-body density progression (chest/back/arms, armpit, leg, and genital hair).
 
 ## Preview
 
@@ -29,8 +29,8 @@ A **GTA VI (Xbox Series 1.0.2.1, offline Story Mode)** mod (Kerosene addon + VIS
 ## Requirements
 
 - GTA VI Xbox Series build **1.0.2.1** (PE timestamp `1794606036`, offline Story Mode via VODKA)
-- **VISE 0.9.5+** (for `VISE::_ITEM_INFO_ADD`, `_ITEM_SET_NAME`, `_ITEM_SET_ADD_TO_NODE`, `_STORE_ITEM_ADD`)
-- **Kerosene** (v0.14.x) + **ViceHook**
+- **VISE 0.9.5+** (recommended **0.9.7+**, includes **ViceHook**)
+- **Kerosene** *(Optional)* — only required if you want the in-game `F2` debug/diagnostic menu pages; the safehouse mirror **Body Hair** feature works standalone without Kerosene.
 
 ## Installation
 
@@ -66,8 +66,8 @@ Output: a ready-to-drop `build\` folder (`build\mods\FluffyJSON.asi` + `build\sc
 ```text
 FluffyJSON/
   build.bat                        MSVC build script -> drag-and-drop build\ folder
-  src\main.cpp                     Kerosene addon (v1.0.1): Home-Free AcquireCost fix, mirror apply closure, outfit save & diagnostic tools
-  vise\fluffyjson_bodyhair.luau    VISE 0.9.5 Luau script: registers L3/L4/L5 into Jason's mirror Body Hair node (0x036D361E)
+  src\main.cpp                     Standalone ViceHook plugin + optional Kerosene addon (v1.0.2): Home-Free AcquireCost fix, mirror apply closure, outfit save & optional debug UI
+  vise\fluffyjson_bodyhair.luau    VISE 0.9.5+/0.9.7+ Luau script: registers L3/L4/L5 into Jason's mirror Body Hair node (0x036D361E) and syncs native inventory equip state
   third_party\kerosene\            Vendored kerosene_addon.h (Addon API 1.3) & MIT license
   build\                           Drag-and-drop output (gitignored): mods\FluffyJSON.asi + scripts\fluffyjson_bodyhair.luau
 ```

@@ -1,4 +1,4 @@
--- FluffyJSON v1.0.1 - body-hair items for the VISE 0.9.5 native wardrobe item API.
+-- FluffyJSON v1.0.2 - body-hair items for the VISE 0.9.5+ / 0.9.7+ native wardrobe item API.
 -- Memory only: VISE copies/publishes its own tables; no game files are touched.
 --
 -- One-shot registration at startup: as soon as VISE's item-set lists are readable, append the
@@ -79,10 +79,105 @@ local syncAcc = 0.0
 local SLOT_CHEST_HAIR = 0xDA736954
 local IPC_FLUF_INVID  = 0x464C5546 -- 'FLUF' IPC sentinel intercepted by FluffyJSON.asi
 local ipcDummyBuf     = buffer.create(32)
+local lastEquippedCustom = 0
+local equipTargetHash    = 0
+local equipAttempts      = 0
+local grantCooldown      = 0.0
+
+local function make_vise_guid(itemHash: number): buffer
+    -- Deterministic GUID assigned by VISE::_WARDROBE_GRANT (VISE 0.9.7 wardrobe_shop.luau):
+    -- { 0x80000000, 0, 0x56495345 ('VISE'), itemHash }.
+    local guid = buffer.create(32)
+    buffer.writeu32(guid, 0, 0x80000000)
+    buffer.writeu32(guid, 4, 0)
+    buffer.writeu32(guid, 8, 0x56495345)
+    buffer.writeu32(guid, 12, itemHash)
+    return guid
+end
+
+local function get_player_inv_id(): number?
+    if not native_present("PLAYER::PLAYER_PED_ID") or
+       not native_present("INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED") then
+        return nil
+    end
+    local okPed, ped = native_call("PLAYER::PLAYER_PED_ID", "->h")
+    if not okPed or ped == nil or not vise.native.handle_valid(ped) then
+        return nil
+    end
+    local okInv, invId = native_call("INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED", "h->i32", ped)
+    if not okInv or type(invId) ~= "number" or invId == 0 or invId == -1 then
+        return nil
+    end
+    return invId
+end
+
+local function equip_custom_in_inventory(item: any): boolean
+    if not native_present("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID") then
+        return true
+    end
+    local invId = get_player_inv_id()
+    if invId == nil then
+        return false
+    end
+
+    local guid = make_vise_guid(item.hash)
+    local alreadyWorn = false
+    if native_present("INVENTORY::INVENTORY_GET_INVENTORY_ITEM") and
+       native_present("INVENTORY::_INVENTORY_GET_INVENTORY_ITEM_CHILD") then
+        local target = buffer.create(128)
+        local okT, gotT = native_call("INVENTORY::INVENTORY_GET_INVENTORY_ITEM", "i32,buf,buf,b->b", invId, guid, target, false)
+        if not okT or gotT ~= true then
+            return false
+        end
+        alreadyWorn = buffer.readu8(target, 0x28) ~= 0
+        local slot = buffer.readu32(target, 0x24)
+        local parent = buffer.create(32)
+        buffer.copy(parent, 0, target, 0x14, 16)
+        local wardrobe = buffer.create(128)
+        local okW, gotW = native_call("INVENTORY::INVENTORY_GET_INVENTORY_ITEM", "i32,buf,buf,b->b", invId, parent, wardrobe, false)
+        if okW and gotW == true and slot ~= 0 then
+            local count = math.min(buffer.readu32(wardrobe, 0x38), 8192)
+            for i = 0, count - 1 do
+                local child = buffer.create(128)
+                local okC, gotC = native_call("INVENTORY::_INVENTORY_GET_INVENTORY_ITEM_CHILD", "i32,buf,i32,buf->b", invId, parent, i, child)
+                if okC and gotC == true then
+                    local h = buffer.readu32(child, 0x10)
+                    if buffer.readu8(child, 0x28) ~= 0 and
+                       buffer.readu32(child, 0x24) == slot and
+                       h ~= item.hash then
+                        native_call("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", invId, child, false, 0)
+                    end
+                end
+            end
+        end
+    end
+
+    if not alreadyWorn then
+        local okEq, eqRes = native_call("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", invId, guid, true, 0)
+        log(string.format("equipped %s (%s) in inventory -> ok=%s res=%s", item.name_en, hex(item.hash), tostring(okEq), tostring(eqRes)))
+        if not okEq or (type(eqRes) == "number" and eqRes == 0) then
+            return false
+        end
+    end
+    return true
+end
+
+local function unequip_custom_in_inventory(itemHash: number)
+    if itemHash == 0 or not native_present("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID") then
+        return
+    end
+    local invId = get_player_inv_id()
+    if invId == nil then
+        return
+    end
+    local guid = make_vise_guid(itemHash)
+    native_call("INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID", "i32,buf,b,u32->i32", invId, guid, false, 0)
+end
 
 -- Lightweight 20 Hz sync: asks FluffyJSON.asi which custom tier is actually committed (never
--- fires on mirror hover preview!) and grants ONLY that committed tier into Jason's real inventory
--- slot 0xDA736954 via VISE::_WARDROBE_GRANT.
+-- fires on mirror hover preview!), grants ONLY that committed tier via VISE::_WARDROBE_GRANT,
+-- and marks it Equipped via INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID (16-byte VISE GUID) so
+-- the mirror menu natively renders the solid-circle "Applied" badge.
 local function sync_active_custom_grant()
     local okQ, activeHash = native_call(
         "INVENTORY::INVENTORY_GET_GUID_FROM_ITEMID",
@@ -93,15 +188,35 @@ local function sync_active_custom_grant()
         0,
         ipcDummyBuf
     )
-    if not okQ or type(activeHash) ~= "number" or activeHash == 0 then
+    if not okQ or type(activeHash) ~= "number" then
         return
+    end
+    if activeHash == 0 then
+        if lastEquippedCustom ~= 0 then
+            unequip_custom_in_inventory(lastEquippedCustom)
+            lastEquippedCustom = 0
+        end
+        equipTargetHash = 0
+        equipAttempts = 0
+        return
+    end
+    if activeHash ~= equipTargetHash then
+        equipTargetHash = activeHash
+        equipAttempts = 0
     end
     for _, item in ITEMS do
         if item.hash == activeHash then
             local okH, has = native_call("VISE::_WARDROBE_HAS_ITEM", "u32,u32->b", 0, item.hash)
-            if okH and has ~= true then
+            if okH and has ~= true and grantCooldown <= 0 then
                 local okG, resG = native_call("VISE::_WARDROBE_GRANT", "u64,u64,u64->i32", item.hash, SLOT_CHEST_HAIR, 1)
+                grantCooldown = 1.0
                 log(string.format("synced Applied inventory grant for %s (%s) -> ok=%s res=%s", item.name_en, hex(item.hash), tostring(okG), tostring(resG)))
+            end
+            if lastEquippedCustom ~= item.hash and equipAttempts < 10 then
+                equipAttempts += 1
+                if equip_custom_in_inventory(item) then
+                    lastEquippedCustom = item.hash
+                end
             end
             return
         end
@@ -111,6 +226,9 @@ end
 vise.on_tick(function(dt)
     if started then
         local step = if type(dt) == "number" and dt > 0 and dt < 1 then dt else (1 / 60)
+        if grantCooldown > 0 then
+            grantCooldown -= step
+        end
         syncAcc += step
         if syncAcc >= 0.05 then
             syncAcc = 0.0

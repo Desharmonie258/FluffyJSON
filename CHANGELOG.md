@@ -2,6 +2,13 @@
 
 All notable changes to **FluffyJSON** will be documented in this file.
 
+## [1.0.2] - 2026-12-22
+
+### Added & Improved
+- **Kerosene is now optional**: `FluffyJSON.asi` now runs its core mirror logic on a standalone ViceHook script fiber (`scriptRegister` in `DllMain`), so the 5-tier safehouse mirror **Body Hair** menu works out-of-the-box with just **VISE + ViceHook**. Installing **Kerosene** automatically attaches the optional `F2` debug/diagnostic pages.
+- **Native solid-circle "Applied" badge (`●✓`)**: Adopted VISE 0.9.7's deterministic 16-byte inventory GUID convention (`{ 0x80000000, 0, 0x56495345, itemHash }`) in `fluffyjson_bodyhair.luau` to natively unequip old slot items and equip the active custom tier via `INVENTORY::_INVENTORY_EQUIP_ITEM_WITH_GUID`.
+- **Post-equip appearance guard**: Added a short post-commit verification pass in `FluffyJSON.asi` so async inventory equip transactions never strip the layered Tier 2 Hairy base or full-body hair pieces, plus a 1-second cooldown on `VISE::_WARDROBE_GRANT`.
+
 ## [1.0.1] - 2026-12-21
 
 ### Fixed & Improved
