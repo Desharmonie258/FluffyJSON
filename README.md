@@ -10,7 +10,7 @@ A **GTA VI (Xbox Series 1.0.2.1, offline Story Mode)** mod (standalone ViceHook 
 
 ## Features
 
-- **Native Safehouse Mirror Integration**: Adds 3 new tiers directly into Jason's safehouse bathroom mirror under **Body Hair**, with live hover preview, Apply/Select flow, outfit persistence (survives exiting the mirror and saving/reloading), and clean restoration back to vanilla Tier 1/2.
+- **Native Safehouse Mirror Integration**: Adds 3 new tiers directly into Jason's safehouse bathroom mirror under **Body Hair**, with live hover preview, Apply/Select flow, per-save persistence via VISE 1.0.0 story save blobs (automatically restores on game restart, save reload, and character switch), and clean restoration back to vanilla Tier 1/2.
 - **Full-Body Hair Coverage**: Tiers 3, 4, and 5 equip coordinated `bodyhairfull`, `armpithairfull`, `leghairfull`, and `genitalhairfull` MetaPed components on top of the vanilla Hairy Chest base.
 - **Bilingual Names (Auto-Detected)**: Automatically displays English or Chinese names based on the active game language.
 - **Keybind-Agnostic**: Works with custom keybinds (including TrueKeys) and gamepads without hardcoding physical keys.
@@ -29,7 +29,7 @@ A **GTA VI (Xbox Series 1.0.2.1, offline Story Mode)** mod (standalone ViceHook 
 ## Requirements
 
 - GTA VI Xbox Series build **1.0.2.1** (PE timestamp `1794606036`, offline Story Mode via VODKA)
-- **VISE 0.9.5+** (recommended **0.9.7+**, includes **ViceHook**)
+- **VISE 0.9.5+** (recommended **1.0.0+**, includes **ViceHook**; VISE 0.9.9+/1.0.0 enables per-save persistence and `_ITEM_OWN_KIT`)
 - **Kerosene** *(Optional)* — only required if you want the in-game `F2` debug/diagnostic menu pages; the safehouse mirror **Body Hair** feature works standalone without Kerosene.
 
 ## Installation
@@ -66,8 +66,8 @@ Output: a ready-to-drop `build\` folder (`build\mods\FluffyJSON.asi` + `build\sc
 ```text
 FluffyJSON/
   build.bat                        MSVC build script -> drag-and-drop build\ folder
-  src\main.cpp                     Standalone ViceHook plugin + optional Kerosene addon (v1.0.2): Home-Free AcquireCost fix, mirror apply closure, outfit save & optional debug UI
-  vise\fluffyjson_bodyhair.luau    VISE 0.9.5+/0.9.7+ Luau script: registers L3/L4/L5 into Jason's mirror Body Hair node (0x036D361E) and syncs native inventory equip state
+  src\main.cpp                     Standalone ViceHook plugin + optional Kerosene addon (v1.0.3): Home-Free AcquireCost fix, mirror apply closure, save-restore handler & optional debug UI
+  vise\fluffyjson_bodyhair.luau    VISE 0.9.5+/1.0.0+ Luau script: registers L3/L4/L5 into Jason's mirror Body Hair node (0x036D361E), syncs native equip state & story save blobs
   third_party\kerosene\            Vendored kerosene_addon.h (Addon API 1.3) & MIT license
   build\                           Drag-and-drop output (gitignored): mods\FluffyJSON.asi + scripts\fluffyjson_bodyhair.luau
 ```

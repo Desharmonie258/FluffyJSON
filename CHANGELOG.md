@@ -2,6 +2,13 @@
 
 All notable changes to **FluffyJSON** will be documented in this file.
 
+## [1.0.3] - 2026-12-26
+
+### Added & Improved
+- **Per-save persistence across restarts and save reloads**: Integrated VISE 1.0.0's `vise.gameui.save_get` / `save_set` story-save blobs (`fluffyjson.bodyhair`) so each GTA VI save slot remembers Jason's selected body-hair tier (including vanilla Tier 1/2) and automatically restores both his layered full-body hair and native mirror `●✓` equipped state on game launch, save load, or Lucia → Jason character switch — no need to revisit the mirror.
+- **Character-safe restore**: Added `PLAYER::_GET_PLAYER_CHARACTER_HASH` checks in both `FluffyJSON.asi` and `fluffyjson_bodyhair.luau` so saves loaded as Lucia are never modified and Jason's tier restores automatically upon switching back.
+- **VISE 0.9.9+ / 1.0.0 API adoption**: Calls `VISE::_ITEM_OWN_KIT` during registration (when available) so real `bodyhairfull` hashes resolve their own MetaPed kit during preload and save-load lookup, and registers a ViceHook `unloadHandlerRegister` callback for clean hot-reload teardown.
+
 ## [1.0.2] - 2026-12-22
 
 ### Added & Improved

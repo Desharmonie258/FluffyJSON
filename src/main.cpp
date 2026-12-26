@@ -33,10 +33,10 @@
 
 #define PROBE_ID      "fluffyjson.bodyhair"
 #define PROBE_NAME    "FluffyJSON"
-#define PROBE_VERSION "1.0.2"
+#define PROBE_VERSION "1.0.3"
 
 // Readable by Workshop tools without loading the DLL. Literals are required by the macro.
-KEROSENE_ADDON_MANIFEST("fluffyjson.bodyhair", "FluffyJSON", "1.0.2", 0);
+KEROSENE_ADDON_MANIFEST("fluffyjson.bodyhair", "FluffyJSON", "1.0.3", 0);
 
 namespace {
 
@@ -232,6 +232,7 @@ typedef void* (*VhGameBaseFn)();
 typedef uint32_t (*VhGameVersionFn)();
 typedef void (*VhScriptRegisterFn)(HMODULE, void(*)());
 typedef void (*VhScriptUnregisterFn)(HMODULE);
+typedef void (*VhUnloadRegisterFn)(HMODULE, void(*)());
 
 VhInitFn   g_init = nullptr;
 VhPushFn   g_push = nullptr;
@@ -2139,7 +2140,8 @@ const uint8_t kExpInvGetGuid2[13] = {
     0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE
 };
 constexpr uint32_t kInvIdJason       = 0xC0000003u;
-constexpr uint32_t kInvIdFlufIpc     = 0x464C5546u; // 'FLUF' IPC sentinel from fluffyjson_bodyhair.luau
+constexpr uint32_t kInvIdFlufIpc     = 0x464C5546u; // 'FLUF' IPC read from fluffyjson_bodyhair.luau
+constexpr uint32_t kInvIdFlufRestore = 0x464C5552u; // 'FLUR' IPC restore from VISE 1.0.0 save_get
 constexpr uint32_t kSlotChestHair    = 0xDA736954u;
 constexpr uint32_t kPersCharJason    = 0x072B3FF4u;
 
@@ -2166,7 +2168,16 @@ volatile bool g_initWornChecked = false;
 volatile bool g_initWornInFlight = false;
 
 volatile uint32_t g_pendingCommitItem  = 0;
+volatile uint32_t g_pendingRestoreItem = 0;
 volatile bool     g_commitInFlight     = false;
+
+bool isCurrentPlayerJason() {
+    if (!resolve_vh() || !g_init || !g_push || !g_call) return false;
+    g_init(0x6BB683FC651CCE47ULL); // PLAYER::_GET_PLAYER_CHARACTER_HASH
+    g_push(0ULL);
+    uint64_t* r = g_call();
+    return r != nullptr && static_cast<uint32_t>(r[0]) == kPersCharJason;
+}
 
 bool isCustomBodyHairItem(uint32_t h) {
     return h == kViseL3 || h == kViseL4 || h == kViseL5;
@@ -2418,6 +2429,45 @@ void jobCheckInitialCustomWorn(void*) {
     g_committedTier = hasHairy ? kMirrorItemHairy : kMirrorItemShaved;
 }
 
+void jobRestoreSavedTier(void*) {
+    resolve_vh();
+    ensure_base();
+    const uint32_t target = g_pendingRestoreItem;
+    if (!isCustomBodyHairItem(target)) {
+        g_pendingRestoreItem = 0;
+        return;
+    }
+    if (!isCurrentPlayerJason()) {
+        // Save loaded as Lucia (or character not ready yet); keep pending until Jason is active.
+        return;
+    }
+    uint64_t ref[2] = {0, 0};
+    if (!get_player_ped(ref)) return;
+    uint64_t ped = 0, meta = 0;
+    if (!ped_to_meta(ref, ped, meta)) return;
+    WornRec worn[kMaxWorn];
+    if (read_worn_records(meta, worn, kMaxWorn) <= 0) return;
+
+    g_pendingRestoreItem = 0;
+    if (!isTierFullyWorn(ref, target)) {
+        logf("FluffyJSON: restoring saved custom tier 0x%08X + Hairy base", target);
+        applyTierAppearance(ref, target, false);
+    }
+    // Verify briefly after spawn/load in case post-load wardrobe init or VISE inventory equip
+    // rebuilds Jason's MetaPed components a moment later.
+    if (g_wait) {
+        for (int pass = 0; pass < 4; ++pass) {
+            g_wait(400);
+            if (g_pendingCommitItem != 0 || g_pendingRestoreItem != 0 || g_activeCustomItem != target) break;
+            if (!isCurrentPlayerJason() || !get_player_ped(ref)) break;
+            if (!isTierFullyWorn(ref, target)) {
+                logf("FluffyJSON: post-load re-applying saved custom tier 0x%08X + Hairy base", target);
+                applyTierAppearance(ref, target, false);
+            }
+        }
+    }
+}
+
 void jobVerifyAfterMirror(void*) {
     if (g_wait) g_wait(350);
     const uint32_t want = g_activeCustomItem;
@@ -2472,10 +2522,26 @@ void detourInvGuid2(InvGuidNativeCtx* ctx) {
         slotHash = static_cast<uint32_t>(ctx->args[3]);
     }
 
-    // Lightweight IPC from fluffyjson_bodyhair.luau: returns the committed custom tier hash
-    // (0 if vanilla) so Luau ONLY grants the committed tier and NEVER grants on hover preview.
+    // Lightweight IPC from fluffyjson_bodyhair.luau:
+    // - 'FLUF': returns the committed custom tier hash (0 if vanilla).
+    // - 'FLUR': restores the saved tier from VISE 1.0.0 story save blob (vise.gameui.save_get).
     if (invId == kInvIdFlufIpc) {
         if (ctx && ctx->ret) *ctx->ret = static_cast<uint64_t>(g_activeCustomItem);
+        return;
+    }
+    if (invId == kInvIdFlufRestore) {
+        if (isCustomBodyHairItem(itemHash)) {
+            g_activeCustomItem = itemHash;
+            g_committedTier = itemHash;
+            g_pendingRestoreItem = itemHash;
+            g_initWornChecked = true;
+            logf("FluffyJSON: received saved custom tier 0x%08X from VISE save blob", itemHash);
+        } else {
+            g_activeCustomItem = 0;
+            g_pendingRestoreItem = 0;
+            g_initWornChecked = true;
+        }
+        if (ctx && ctx->ret) *ctx->ret = 1ULL;
         return;
     }
 
@@ -2701,12 +2767,17 @@ void standaloneScriptMain() {
     installExecTxTrace();
     logf("FluffyJSON %s standalone ViceHook script active (Kerosene optional; debug UI attaches when Kerosene loads)", PROBE_VERSION);
 
+    bool wasJason = false;
     while (true) {
         const uint64_t now = GetTickCount64();
 
         if (!g_commitInFlight && g_pendingCommitItem != 0) {
             g_commitInFlight = true;
             jobCommitMirrorTier(nullptr);
+        }
+
+        if (!g_commitInFlight && g_pendingRestoreItem != 0) {
+            jobRestoreSavedTier(nullptr);
         }
 
         if (g_needExitVerify && !g_commitInFlight && g_activeCustomItem != 0 &&
@@ -2717,7 +2788,13 @@ void standaloneScriptMain() {
 
         if (now >= g_viseFixNextTry) {
             g_viseFixNextTry = now + 1000;
-            if (!g_initWornChecked && !g_initWornInFlight) {
+            const bool isJasonNow = isCurrentPlayerJason();
+            if (isJasonNow && !wasJason && g_activeCustomItem != 0 && !g_commitInFlight) {
+                g_pendingRestoreItem = g_activeCustomItem;
+            }
+            wasJason = isJasonNow;
+
+            if (!g_initWornChecked && !g_initWornInFlight && isJasonNow) {
                 g_initWornInFlight = true;
                 jobCheckInitialCustomWorn(nullptr);
             }
@@ -2728,6 +2805,13 @@ void standaloneScriptMain() {
 
         g_wait(16);
     }
+}
+
+void onViceHookUnload() {
+    removeExecTxTrace();
+    mirrorTraceRemove();
+    mirrorRestore();
+    viseCostRestore();
 }
 
 void KEROSENE_CALL onViseFixTick(void*, double) {
@@ -3006,6 +3090,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
             if (reg) {
                 reg(hinst, standaloneScriptMain);
                 g_standaloneRegistered = true;
+            }
+            auto unlReg = reinterpret_cast<VhUnloadRegisterFn>(reinterpret_cast<void*>(GetProcAddress(vh, "unloadHandlerRegister")));
+            if (unlReg) {
+                unlReg(hinst, onViceHookUnload);
             }
         }
     } else if (reason == DLL_PROCESS_DETACH) {

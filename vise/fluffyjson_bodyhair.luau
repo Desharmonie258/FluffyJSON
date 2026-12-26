@@ -1,4 +1,4 @@
--- FluffyJSON v1.0.2 - body-hair items for the VISE 0.9.5+ / 0.9.7+ native wardrobe item API.
+-- FluffyJSON v1.0.3 - body-hair items for the VISE 0.9.5+ / 1.0.0+ native wardrobe item API.
 -- Memory only: VISE copies/publishes its own tables; no game files are touched.
 --
 -- One-shot registration at startup: as soon as VISE's item-set lists are readable, append the
@@ -76,13 +76,91 @@ end
 
 local started = false
 local syncAcc = 0.0
-local SLOT_CHEST_HAIR = 0xDA736954
-local IPC_FLUF_INVID  = 0x464C5546 -- 'FLUF' IPC sentinel intercepted by FluffyJSON.asi
-local ipcDummyBuf     = buffer.create(32)
+local saveAcc = 0.0
+local SLOT_CHEST_HAIR  = 0xDA736954
+local PERSCHAR_JASON   = 0x072B3FF4
+local IPC_FLUF_INVID   = 0x464C5546 -- 'FLUF' IPC read from FluffyJSON.asi
+local IPC_FLUF_RESTORE = 0x464C5552 -- 'FLUR' IPC restore into FluffyJSON.asi
+local SAVE_BLOB_NAME   = "fluffyjson.bodyhair"
+local ipcDummyBuf      = buffer.create(32)
 local lastEquippedCustom = 0
 local equipTargetHash    = 0
 local equipAttempts      = 0
 local grantCooldown      = 0.0
+local lastSaveGen        = -1
+local lastSavedHash      = -1
+local saveBlobReady      = false
+
+local function is_valid_custom_hash(h: number): boolean
+    for _, item in ITEMS do
+        if item.hash == h then
+            return true
+        end
+    end
+    return false
+end
+
+local function is_player_jason(): boolean
+    if not native_present("PLAYER::_GET_PLAYER_CHARACTER_HASH") then
+        return true
+    end
+    local okCh, ch = native_call("PLAYER::_GET_PLAYER_CHARACTER_HASH", "i32->u32", 0)
+    return okCh and ch == PERSCHAR_JASON
+end
+
+local function push_restore_to_asi(savedHash: number): boolean
+    local okR, resR = native_call(
+        "INVENTORY::INVENTORY_GET_GUID_FROM_ITEMID",
+        "u32,buf,u32,u32,buf->u32",
+        IPC_FLUF_RESTORE,
+        ipcDummyBuf,
+        savedHash,
+        0,
+        ipcDummyBuf
+    )
+    return okR and resR == 1
+end
+
+-- VISE 1.0.0 story-save persistence (vise.gameui.save_get / save_set):
+-- Each GTA VI story save carries our chosen tier hash. When the game starts or a different save
+-- is loaded, save_get's generation advances and we automatically push the saved tier to
+-- FluffyJSON.asi so Jason keeps his body hair without revisiting the mirror.
+local function sync_save_blob(activeHash: number): boolean
+    local gameui = (vise :: any).gameui
+    if type(gameui) ~= "table" or type(gameui.save_get) ~= "function" or type(gameui.save_set) ~= "function" then
+        return false
+    end
+    local okG, gen, payload = pcall(gameui.save_get, SAVE_BLOB_NAME)
+    if not okG or type(gen) ~= "number" then
+        return false
+    end
+    if gen ~= lastSaveGen then
+        local parsed = if type(payload) == "string" and payload ~= "" then tonumber(payload) else 0
+        local savedHash = if type(parsed) == "number" and is_valid_custom_hash(parsed) then parsed else 0
+        if not push_restore_to_asi(savedHash) then
+            -- FluffyJSON.asi hook not installed yet; retry on next 0.25s tick.
+            return false
+        end
+        lastSaveGen = gen
+        lastSavedHash = savedHash
+        saveBlobReady = true
+        lastEquippedCustom = 0
+        equipTargetHash = 0
+        equipAttempts = 0
+        grantCooldown = 0.0
+        log(string.format("restored tier %s from story save blob (gen=%d)", hex(savedHash), gen))
+        return true
+    end
+    if saveBlobReady and activeHash ~= lastSavedHash then
+        local body = string.format("0x%08X", activeHash)
+        local okS, resS = pcall(gameui.save_set, SAVE_BLOB_NAME, lastSaveGen, body)
+        if okS and resS == true then
+            lastSavedHash = activeHash
+            log(string.format("saved tier %s to story save blob (gen=%d)", hex(activeHash), lastSaveGen))
+        end
+    end
+    return false
+end
 
 local function make_vise_guid(itemHash: number): buffer
     -- Deterministic GUID assigned by VISE::_WARDROBE_GRANT (VISE 0.9.7 wardrobe_shop.luau):
@@ -191,6 +269,15 @@ local function sync_active_custom_grant()
     if not okQ or type(activeHash) ~= "number" then
         return
     end
+    if saveAcc >= 0.25 then
+        saveAcc = 0.0
+        if sync_save_blob(activeHash) then
+            return
+        end
+    end
+    if not is_player_jason() then
+        return
+    end
     if activeHash == 0 then
         if lastEquippedCustom ~= 0 then
             unequip_custom_in_inventory(lastEquippedCustom)
@@ -230,6 +317,7 @@ vise.on_tick(function(dt)
             grantCooldown -= step
         end
         syncAcc += step
+        saveAcc += step
         if syncAcc >= 0.05 then
             syncAcc = 0.0
             sync_active_custom_grant()
@@ -296,6 +384,14 @@ vise.on_tick(function(dt)
             native_call("VISE::_ITEM_INFO_PRELOAD", "u64,u64->i32", hash, usedTemplate)
         end
 
+        -- VISE 0.9.9+ / 1.0.0: mark each real bodyhairfull hash as its own MetaPed kit so
+        -- preload and save-load lookup (#448) resolve the real bodyhairfull asset directly.
+        local ownKitRes: any = "n/a"
+        if native_present("VISE::_ITEM_OWN_KIT") then
+            local _, resK = native_call("VISE::_ITEM_OWN_KIT", "u64->i32", hash)
+            ownKitRes = resK
+        end
+
         -- Wait only until the game's item-set lists are loaded: VISE answers -1 (not loaded) or
         -- -2 (busy/fault). Anything >= 0 means the item is in the node lists.
         local placed = false
@@ -339,12 +435,13 @@ vise.on_tick(function(dt)
             done += 1
         end
         log(string.format(
-            "%s %s %s : method=%s, name=%s, addToNode=%s, storeAdd=%s(%s)",
+            "%s %s %s : method=%s, name=%s, ownKit=%s, addToNode=%s, storeAdd=%s(%s)",
             if (placed and priced) then "OK" else "FAILED",
             displayName,
             hex(hash),
             how,
             tostring(resName),
+            tostring(ownKitRes),
             tostring(placed),
             tostring(priced),
             tostring(priceRes)
